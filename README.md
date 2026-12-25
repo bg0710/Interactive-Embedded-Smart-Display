@@ -11,7 +11,8 @@ Dokira is a pair of animated eyes on a 1.28-inch round display. It reacts to how
 
 It also has five modes, plays GIFs you upload, shows messages and calendar reminders, and is controlled from a phone web app that the ESP32 serves itself. There is no app store and no cloud.
 
-**Project page, with video clips of every reaction:** https://bg0710.github.io/projects/dokira.html
+- **Project page, with video clips of every reaction:** https://bg0710.github.io/projects/dokira.html
+- **Technical report:** [`docs/Dokira_Technical_Report.pdf`](docs/Dokira_Technical_Report.pdf)
 
 ![Dokira prototype](media/photos/prototype.jpg)
 
@@ -96,6 +97,8 @@ tools/
   make_fonts.py      converts TTF fonts to TFT_eSPI smooth-font data
 media/
   photos/, clips/    photos and short clips of the device and app
+docs/
+  Dokira_Technical_Report.pdf   technical report for this version (LaTeX source in report_source/)
 docs/first-prototype/
   technical report and diagrams of the first version (display, IMU and LittleFS frames, before the Wi-Fi app)
 ```

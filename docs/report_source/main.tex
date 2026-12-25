@@ -1,0 +1,365 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[section]{placeins}
+\graphicspath{{fig/}}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\lstset{basicstyle=\ttfamily\footnotesize,frame=single,rulecolor=\color{gray},columns=fullflexible,breaklines=true,keywordstyle=\bfseries,language=C++}
+
+\title{\textbf{Dokira: an ESP32-S3 Desk Companion with a Phone App}\\[4pt]
+\large Technical Report}
+\author{Bhargab Gogoi\\
+\small M.Tech (Smart Electric Grid), Department of Electrical Engineering\\
+\small National Institute of Technology Warangal\\
+\small \href{mailto:gogoibhargab77@gmail.com}{gogoibhargab77@gmail.com} \quad
+\href{https://github.com/bg0710/Interactive-Embedded-Smart-Display}{github.com/bg0710/Interactive-Embedded-Smart-Display}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Dokira is an interactive desk companion built on an ESP32-S3, a 1.28-inch $240\times240$ GC9A01A round TFT and an MPU6050 inertial sensor. A pair of procedurally drawn eyes reacts to how the device is handled. Shaking it makes it angry, spinning it makes it dizzy, tilting it makes the eyes look that way, and leaving it still makes it fall asleep. Five modes (Normal, Music, Love, Motivation and Clock) run underneath these reactions. Dokira plays user GIFs from a 12.9~MB flash partition and shows messages and calendar reminders. All control is through a phone web app that the ESP32 itself serves, using its own access point, a captive portal, mDNS and a 22-endpoint JSON API, with no app store or cloud service. This report describes the hardware and the flicker-free rendering method. It also gives the motion-detection rules and the state machine, the mode engine, the networking and web API, the GIF and storage design, and a streaming iCal parser that runs as a FreeRTOS task on the second core so that calendar sync never stalls the animation.
+\end{abstract}
+
+\noindent\textbf{Keywords:} ESP32-S3, embedded graphics, sprite double-buffering, MPU6050, gesture detection, finite-state machine, FreeRTOS, embedded web server, LittleFS, iCalendar parsing.
+
+% ------------------------------------------------------------------
+\section{Introduction}
+Small displays driven by microcontrollers are common, but making them feel alive takes three things:
+\begin{enumerate}
+\item animation smooth enough that the eye cannot see the redraw;
+\item input that feels natural rather than button-driven;
+\item enough connectivity to be useful, without becoming a cloud product.
+\end{enumerate}
+Dokira addresses all three on a single ESP32-S3.
+
+The project went through two versions. The first prototype played pre-rendered frames stored in LittleFS and used the IMU for simple interaction; it is documented separately in the repository under \texttt{docs/first-prototype/}. This report covers the second version. It replaces stored frames with procedurally drawn, eased animation and adds a motion state machine and five modes. It also adds Wi-Fi with a self-hosted phone app, GIF upload and calendar reminders. The firmware is about 3{,}200 lines of C++ written for the Arduino core, plus a single-file web app embedded in the firmware.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{prototype.jpg}
+\caption{Breadboard prototype: ESP32-S3 module (left), MPU6050 (centre), GC9A01A round display (right) and a push-button.}
+\label{fig:proto}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{System Architecture and Hardware}
+Figure~\ref{fig:arch} shows the system. The ESP32-S3 WROOM-1 N16R8 module has two Xtensa cores, Wi-Fi and 16~MB of flash. The display uses SPI and the IMU uses I\textsuperscript{2}C. A single push-button provides local control, and everything else goes through the phone.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{d1_architecture.png}
+\caption{System architecture.}
+\label{fig:arch}
+\end{figure}
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Hardware and connections.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Part & Role & Connection \\
+\midrule
+ESP32-S3 WROOM-1 N16R8 & Controller, Wi-Fi, 16 MB flash & USB power \\
+GC9A01A 1.28$''$ TFT, $240\times240$ & The face & SPI: SCL 36, SDA 35, DC 5, CS 10 \\
+MPU6050 & Accelerometer + gyroscope & I\textsuperscript{2}C: SDA 8, SCL 9, addr.\ 0x68 \\
+Push-button & Tap / double / triple / hold & GPIO 4 to GND, internal pull-up \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{A pin conflict.} On the N16R8 module, GPIO 35 and 36 are used by the octal PSRAM interface. Driving the display from these pins therefore requires PSRAM to be disabled in the build. With PSRAM off, the 115~KB frame buffer has to fit in internal SRAM. Getting the display running also meant working through the TFT\_eSPI SPI-port and pin configuration.
+
+% ------------------------------------------------------------------
+\section{Flicker-Free Rendering}
+\subsection{Full-frame sprite}
+The first approach drew shapes directly to the display. Because each eye was erased and redrawn in place, the panel briefly showed partial frames, which looked like flicker. The fix is double-buffering: every frame is composed in a full-screen sprite in RAM and sent to the panel in one transfer.
+\[
+240 \times 240 \times 2~\text{bytes (RGB565)} = 115{,}200~\text{bytes}.
+\]
+The draw order in \texttt{drawFrame()} is:
+\begin{enumerate}
+\item background tint;
+\item phase effects: anger lines, smoke puffs, dizzy stars, sweat drops, Zzz;
+\item mode effects: equaliser ring, hearts, focus ring, clock face;
+\item the two eyes;
+\item blush and mouth;
+\item the mode banner;
+\item a single \texttt{pushSprite()}.
+\end{enumerate}
+During a shake, the whole sprite is pushed with a small vertical offset to make the face jolt.
+
+\subsection{Procedural, eased animation}
+\begin{itemize}
+\item \textbf{The eyes:} each is an 84~px rounded cyan shape with a highlight and a blue pupil, drawn from geometry rather than stored images, so any expression is a change of parameters.
+\item \textbf{Easing:} openness, pupil position and the whole-face offset are moved part of the way toward their targets every frame, which gives smooth motion without keyframes.
+\item \textbf{Blinks and glances:} blinks are scheduled at random intervals, and the gaze wanders while idle.
+\item \textbf{Frame timing:} the main loop pauses 16~ms between frames, or 40~ms while asleep to save power.
+\end{itemize}
+
+\subsection{Typography and boot screen}
+Text uses anti-aliased fonts (Playfair Display and Jost, SIL Open Font License). A Python script (\texttt{tools/make\_fonts.py}) converts the TrueType files to TFT\_eSPI's smooth-font format and embeds them as C arrays. The boot logo is stored as an 8-bit alpha mask, so it can fade in while the gyro calibrates and fade out once the system is ready (Fig.~\ref{fig:boot}).
+
+\begin{figure}[!htbp]
+\centering
+\begin{subfigure}{0.31\textwidth}\includegraphics[width=\linewidth]{boot_logo.jpg}\caption{Boot logo.}\end{subfigure}\hfill
+\begin{subfigure}{0.31\textwidth}\includegraphics[width=\linewidth]{first_boot_time.jpg}\caption{Asking for the time.}\end{subfigure}\hfill
+\begin{subfigure}{0.31\textwidth}\includegraphics[width=\linewidth]{clip_idle.jpg}\caption{Idle face.}\end{subfigure}
+\caption{Rendering examples.}
+\label{fig:boot}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Motion Sensing and the Reaction State Machine}
+\subsection{Sensor processing}
+The MPU6050 is read over I\textsuperscript{2}C with direct register access. At boot, the gyro bias is averaged while the device is held still and then subtracted from every reading. Two quantities are derived from each sample:
+\[
+j = |a_x - a_{x,\text{prev}}| + |a_y - a_{y,\text{prev}}| + |a_z - a_{z,\text{prev}}|, \qquad
+\omega = \sqrt{g_x^2 + g_y^2 + g_z^2}.
+\]
+Here $j$ is the ``jerk'', the change in acceleration between samples (in g), and $\omega$ is the rotation rate in $^\circ$/s.
+
+\textbf{Tilt} is computed from the normalised gravity direction, smoothed with a factor of 0.2 per sample, relative to a rest pose captured at boot. Samples with $|a|$ outside 0.6--1.4~g are ignored, so that shaking does not count as tilting. The pupils move by up to $\pm18$~px horizontally and $\pm10$~px vertically. The whole face follows at $1.2\times$ the tilt and the mouth at $0.6\times$, which gives a slight parallax.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Gesture detection rules (constants in the firmware's tuning block).}
+\label{tab:rules}
+\begin{tabular}{@{}l>{\raggedright}p{0.5\textwidth}>{\raggedright\arraybackslash}p{0.27\textwidth}@{}}
+\toprule
+Gesture & Rule & Reaction \\
+\midrule
+Shake & 3 spikes with $j>1.2$~g, spaced at least 60~ms apart, within 700~ms & \textsc{Angry} \\
+Spin & $\omega > 300^\circ$/s continuously for 0.7~s (a shake reverses direction, so it never qualifies) & \textsc{Dizzy} \\
+Tilt & gravity direction vs.\ rest pose & eyes and face follow \\
+Stillness & no $j>0.15$~g and no $\omega>30^\circ$/s for 60~s (Normal mode) & \textsc{Sleepy} $\rightarrow$ \textsc{Sleep} \\
+Bob (Music) & $0.35<j<1.2$~g, beats 300--1000~ms apart & beat locks to the user's tempo \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Tempo tracking.} In Music mode, the beat interval is updated as an exponential average of the user's bobbing,
+\[
+T_\text{beat} \leftarrow 0.6\,T_\text{beat} + 0.4\,T_\text{bob},
+\]
+so the face settles onto the user's tempo within a few beats.
+
+\subsection{State machine}
+The reactions form a finite-state machine (Fig.~\ref{fig:fsm}). It sits above the mode engine: a reaction temporarily overrides the mode's face, and when it ends the device returns to the mode it was in. Hold times are measured from the last trigger, so continued shaking keeps Dokira angry and it only calms down 3.5~s after the shaking stops.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{d2_state_machine.png}
+\caption{Reaction state machine with transition conditions and durations.}
+\label{fig:fsm}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\begin{subfigure}{0.4\textwidth}\includegraphics[width=\linewidth]{clip_tilt.jpg}\caption{Tilt: the eyes follow.}\end{subfigure}\hspace{0.05\textwidth}
+\begin{subfigure}{0.4\textwidth}\includegraphics[width=\linewidth]{clip_angry.jpg}\caption{Shake: angry.}\end{subfigure}
+\caption{Motion reactions (frames from the clips on the project page).}
+\end{figure}
+
+\subsection{Single-button interface}
+The button is decoded in software with a 25~ms debounce, a 350~ms gap between multiple taps and a 1.5~s long press:
+\begin{itemize}
+\item \textbf{Tap:} next mode. A tap also dismisses a reminder or stops a GIF or message.
+\item \textbf{Double tap:} poke. Each mode reacts in its own way, for example \textsc{Happy} in Normal or heart-eyes in Love.
+\item \textbf{Triple tap:} toggles tilt-to-look. Switching it on captures the current pose as ``straight''.
+\item \textbf{Long press:} manual sleep. After a manual sleep, only the button or a shake wakes it.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section{Mode Engine}
+\begin{table}[!htbp]
+\centering\small
+\caption{Modes and their behaviour.}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.78\textwidth}@{}}
+\toprule
+Mode & Behaviour \\
+\midrule
+Normal & Blinks, looks around, follows tilt, falls asleep after 60 s of stillness. \\
+Music & Sub-states Groove $\rightarrow$ Hype $\rightarrow$ Spin $\rightarrow$ Chill (8/6/6/8 s). An equaliser ring on the rim, notes floating up; the face bounces on a 112 BPM beat or the user's tempo. \\
+Love & Dreamy $\rightarrow$ Heart-eyes $\rightarrow$ Shy (blush) $\rightarrow$ Float, with a heartbeat pulse and floating hearts. \\
+Motivation & A 25-minute focus ring, a pep-talk line every 30 s, and a confetti celebration when the session completes. \\
+Clock & Time and date with a 60-tick seconds ring; the time comes from the phone, or from NTP when online. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\begin{subfigure}{0.24\textwidth}\includegraphics[width=\linewidth]{music_eq.jpg}\caption{Music.}\end{subfigure}\hfill
+\begin{subfigure}{0.24\textwidth}\includegraphics[width=\linewidth]{love.jpg}\caption{Love.}\end{subfigure}\hfill
+\begin{subfigure}{0.24\textwidth}\includegraphics[width=\linewidth]{focus_timer.jpg}\caption{Motivation.}\end{subfigure}\hfill
+\begin{subfigure}{0.24\textwidth}\includegraphics[width=\linewidth]{clock.jpg}\caption{Clock.}\end{subfigure}
+\caption{Four of the five modes on the device.}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Firmware Structure}
+Figure~\ref{fig:fw} shows how work is split across the two cores:
+\begin{itemize}
+\item \textbf{Core 1} runs the Arduino loop: serving web requests and captive DNS, checking reminders, reading the button and IMU, updating the phase and mode, and drawing the frame. While a GIF plays, the loop decodes GIF frames instead of drawing the face.
+\item \textbf{Core 0} runs a FreeRTOS task for calendar sync. Network downloads can take seconds, and on the main loop they would freeze the face.
+\end{itemize}
+The two cores share the event list through a mutex. The sync task builds a new list privately and then copies it in under the lock, so the main loop only ever sees a complete list.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{d3_firmware.png}
+\caption{Work split between the two cores.}
+\label{fig:fw}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Networking and the Phone App}
+\subsection{Connectivity}
+\begin{itemize}
+\item \textbf{First boot:} with no saved network, Dokira starts an open setup network (\texttt{Dokira-Setup}). A DNS server answers every lookup with the device's address, so a joining phone pops up the setup page automatically, as a captive portal does.
+\item \textbf{Normal operation:} Dokira joins the saved network (credentials are kept in NVS). It also keeps its own access point (\texttt{Dokira}) running, so the app works without a router.
+\item \textbf{Name:} mDNS advertises \texttt{dokira.local}.
+\item \textbf{Re-entering setup:} holding the button at power-up starts setup mode again.
+\item \textbf{Restricted networks:} college and hostel Wi-Fi often block devices from talking to each other. A phone hotspot or Dokira's own access point works around this.
+\end{itemize}
+
+\subsection{Web app and API}
+The app is a single HTML/CSS/JS file of about 64~KB (including an embedded logo). It is compiled into the firmware as a string in program memory and served from \texttt{/}. Phones can add it to the home screen, where it opens like a native app with its own icon. It talks to 22 HTTP endpoints using JSON (ArduinoJson):
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Web API.}
+\begin{tabular}{@{}>{\raggedright}p{0.42\textwidth}>{\raggedright\arraybackslash}p{0.52\textwidth}@{}}
+\toprule
+Endpoint(s) & Purpose \\
+\midrule
+\texttt{/api/status} & Mode, phase, overlay, Wi-Fi, time, storage, IMU health, free heap \\
+\texttt{/api/mode}, \texttt{/api/action} & Change mode; reactions (poke, angry, dizzy, sleep, wake, tilt) \\
+\texttt{/api/text} & Show a message for a set time \\
+\texttt{/api/gifs}, \texttt{/upload}, \texttt{/api/gif/\{play, raw, stop, delete\}} & GIF library and streamed upload \\
+\texttt{/api/config} (GET/POST) & Calendars, reminders, lead time, 12/24 h clock \\
+\texttt{/api/upcoming}, \texttt{/api/sync} & Next 48 h of events; sync now \\
+\texttt{/api/remind/\{test,dismiss\}} & Test or dismiss a reminder \\
+\texttt{/api/time} & Phone sends epoch time and time-zone offset \\
+\texttt{/api/wifi/scan}, \texttt{/api/wifi} & Scan and save Wi-Fi, then restart \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The home screen shows a \emph{live mirror}: it polls the status every 3~s and redraws Dokira's current face in SVG using the same eye geometry as the firmware. Each time the app opens, it sends the phone's time and time zone, so the clock and reminders work even with no internet connection.
+
+\begin{figure}[!htbp]
+\centering
+\begin{subfigure}{0.3\textwidth}\includegraphics[width=\linewidth]{app_home.jpg}\caption{Home and mirror.}\end{subfigure}\hfill
+\begin{subfigure}{0.3\textwidth}\includegraphics[width=\linewidth]{app_gifs.jpg}\caption{GIF library.}\end{subfigure}\hfill
+\begin{subfigure}{0.3\textwidth}\includegraphics[width=\linewidth]{app_reminders.jpg}\caption{Reminders.}\end{subfigure}
+\caption{The phone app, served by the ESP32.}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{GIFs and Flash Storage}
+\subsection{Flash layout}
+A custom \texttt{partitions.csv} divides the 16~MB flash as follows:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Partition & Size & Contents \\
+\midrule
+NVS & 20 KB & Wi-Fi credentials \\
+OTA data & 8 KB & boot slot information \\
+Application & 3 MB & the firmware \\
+LittleFS & $\approx$12.9 MB & GIFs and \texttt{config.json} \\
+Core dump & 64 KB & crash diagnostics \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Upload}
+GIFs are uploaded as multipart form data and written to flash chunk by chunk, so no RAM buffer the size of the file is needed. Before uploading, the app reads the GIF header in the browser. It warns if the GIF is larger than $240\times240$ (it will be centre-cropped) or bigger than the free space.
+
+\subsection{Playback}
+GIFs are decoded with the AnimatedGIF library through file callbacks on LittleFS. Each decoded line is converted through the frame's palette to RGB565 and written into the same sprite; transparent pixels are skipped. The sprite is then pushed, so GIFs get the same flicker-free path as the face.
+
+\subsection{Built-in GIFs}
+Four GIFs (heartbeat, loading, rain, hello) are compiled into the firmware. They are generated by \texttt{tools/make\_gifs.py}, which draws each frame at twice the resolution, scales it down, and quantises all frames of one animation to a single shared 48-colour palette. A shared palette keeps the files small and avoids colour flicker between frames.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.35\textwidth]{gif_playback.jpg}
+\caption{A GIF uploaded from the phone, playing full-screen.}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Calendar Sync and Reminders}
+\subsection{Sources and alerts}
+Dokira follows up to five calendars, using the private iCal links that Google Calendar, iCloud and Outlook provide, plus up to 24 reminders set in the app. Each reminder is either weekly on chosen days or a one-off on a date. Dokira shows a heads-up a set time before each event, with a bell animation and a coloured ring, and alerts again at the start time. A tap dismisses it.
+
+\subsection{Streaming iCal parser}
+A calendar file can be many times larger than the ESP32's free heap, so it cannot be downloaded and then parsed. Instead, the parser is written as a subclass of Arduino's \texttt{Stream}, and the HTTP client writes the response body straight into it (\texttt{http.writeToStream(\&parser)}). The parser processes the text line by line as it arrives and keeps only what it needs. It handles:
+\begin{itemize}
+\item folded lines, \texttt{VEVENT} blocks, \texttt{SUMMARY}, and \texttt{DTSTART} in UTC, local and all-day form;
+\item \texttt{RRULE} repeats: daily, weekly by day, monthly and yearly, with interval, count and until;
+\item \texttt{EXDATE} exclusions, \texttt{RECURRENCE-ID} overrides and cancelled events.
+\end{itemize}
+Only occurrences in a window from one hour ago to 48~hours ahead are kept. Two simplifications are documented: times with a named time zone are treated as the user's local zone, and complex ``n-th weekday of the month'' rules only yield their first date.
+
+\subsection{Sync task}
+Sync runs every 15 minutes, or immediately on request, inside the FreeRTOS task on core 0. HTTP/1.0 is requested so that the server does not use chunked encoding, and redirects are followed. Occurrences that a \texttt{RECURRENCE-ID} override moved or cancelled are removed from the series. The remaining events are sorted and copied into the shared list under the mutex.
+
+% ------------------------------------------------------------------
+\section{Results}
+The prototype runs every feature described here together on one ESP32-S3:
+\begin{itemize}
+\item \textbf{Animation:} smooth and free of flicker, while the web server, captive DNS and mDNS run alongside it.
+\item \textbf{Gestures:} shake, spin, tilt and stillness are told apart reliably with the thresholds in Table~\ref{tab:rules}. The guard that a spin must be continuous keeps vigorous shakes from registering as spins.
+\item \textbf{Calendar sync:} downloads on core 0 cause no visible stutter on the face.
+\item \textbf{Phone app:} works both through a home router and over Dokira's own access point. The GIF library reported 0.8~MB of 12.9~MB used with five GIFs stored.
+\end{itemize}
+Frame rate and power draw have not yet been measured. Both are listed as further work.
+
+% ------------------------------------------------------------------
+\section{Conclusions and Further Work}
+\begin{enumerate}
+\item On a small microcontroller with no GPU, a full-frame sprite pushed in one transfer is what makes animation look smooth. The flicker was a buffering problem, not a drawing problem.
+\item Natural interaction came from simple, tunable rules on the raw IMU data: spike counts, sustained rate, and gravity against a rest pose. Guards between the rules prevent false triggers, and a state machine keeps the reactions independent of the mode logic.
+\item A single ESP32-S3 can host its own phone app, a REST API and network services next to a real-time animation loop. Moving slow network work to the second core keeps the loop responsive.
+\end{enumerate}
+
+\textbf{Further work:}
+\begin{itemize}
+\item measure the frame rate and sprite-push time, and try DMA transfers;
+\item battery power with deep sleep and wake-on-motion;
+\item a custom PCB and 3D-printed enclosure;
+\item BLE control as an alternative to Wi-Fi;
+\item full time-zone handling in the iCal parser.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\begin{thebibliography}{9}
+\bibitem{esp} Espressif Systems, \emph{ESP32-S3 Technical Reference Manual} and \emph{ESP32-S3-WROOM-1 Datasheet}.
+\bibitem{gc} Galaxycore, \emph{GC9A01A $240\times240$ TFT LCD driver datasheet}.
+\bibitem{mpu} InvenSense, \emph{MPU-6000/MPU-6050 Product Specification} and \emph{Register Map}.
+\bibitem{tft} Bodmer, \emph{TFT\_eSPI} graphics library for Arduino, GitHub.
+\bibitem{gif} L.~Bank, \emph{AnimatedGIF} decoder library, GitHub.
+\bibitem{json} B.~Blanchon, \emph{ArduinoJson} v7, arduinojson.org.
+\bibitem{rfc} B.~Desruisseaux (ed.), ``Internet Calendaring and Scheduling Core Object Specification (iCalendar),'' IETF RFC 5545, 2009.
+\bibitem{rtos} Espressif Systems, \emph{ESP-IDF FreeRTOS (SMP) documentation}.
+\end{thebibliography}
+
+\end{document}
