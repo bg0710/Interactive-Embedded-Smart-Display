@@ -1,250 +1,119 @@
-# Interactive Embedded Smart Display Prototype
+# Dokira: an ESP32-S3 Desk Companion with a Phone App
 
-**ESP32-S3 • GC9A01 TFT • IMU • LittleFS • Embedded C/C++**
+**ESP32-S3 • GC9A01 round TFT • MPU6050 IMU • FreeRTOS • LittleFS • Wi-Fi web app • C/C++ (Arduino)**
 
-An interactive embedded display prototype built around the **ESP32-S3**, a **1.28-inch 240 × 240 GC9A01 circular TFT**, an **IMU**, and **LittleFS** for graphical resource management.
+Dokira is a pair of animated eyes on a 1.28-inch round display. It reacts to how you handle it:
 
-The project brings together microcontroller programming, peripheral communication, graphical rendering, animation control, sensor acquisition, and flash-based resource management.
+- **Shake it:** it gets angry.
+- **Spin it:** it gets dizzy.
+- **Tilt it:** the eyes look that way.
+- **Leave it still:** it falls asleep.
 
-> **Repository status:** The complete firmware source is currently being consolidated and is not yet included. This repository contains the technical documentation, architecture diagrams, and project report rather than placeholder firmware.
+It also has five modes, plays GIFs you upload, shows messages and calendar reminders, and is controlled from a phone web app that the ESP32 serves itself. There is no app store and no cloud.
+
+**Project page, with video clips of every reaction:** https://bg0710.github.io/projects/dokira.html
+
+![Dokira prototype](media/photos/prototype.jpg)
+
+| | | |
+|:-:|:-:|:-:|
+| ![Clock mode](media/photos/clock.jpg) | ![Love mode](media/photos/love.jpg) | ![Focus timer](media/photos/focus_timer.jpg) |
+| Clock | Love | Motivation (25-min focus ring) |
+| ![Music mode](media/photos/music_eq.jpg) | ![GIF playback](media/photos/gif_playback.jpg) | ![Boot logo](media/photos/boot_logo.jpg) |
+| Music (equaliser ring) | A GIF uploaded from the phone | Boot screen |
 
 ---
 
-## System Architecture
+## Features
 
-![System Architecture](images/system_architecture.png)
+- **Flicker-free rendering:** every frame is drawn into one 240 × 240, 16-bit sprite (115 KB) and pushed to the display in one transfer. The eyes are drawn procedurally (rounded 84 px eyes, highlight, pupil), eased every frame, and blink at random intervals. Text uses anti-aliased fonts.
+- **Motion reactions (MPU6050 over I²C, gyro bias calibrated at boot):**
 
-The ESP32-S3 acts as the central controller, coordinating the GC9A01 display, IMU and flash-based graphical resources.
+  | Gesture | Rule | Reaction |
+  |---|---|---|
+  | Shake | 3 jerk spikes > 1.2 g within 700 ms | Angry, then calming |
+  | Spin | Gyro > 300 °/s for 0.7 s continuously | Dizzy (eyes roll, stars, sweat) |
+  | Tilt | Smoothed gravity vector vs. a rest pose captured at boot | Eyes and face follow the tilt; they re-centre when it's held still |
+  | Still 60 s | No jerk > 0.15 g or rotation > 30 °/s | Sleepy, then asleep (Zzz); moving it wakes it |
+  | Bobbing | Gentle jerks 300–1000 ms apart | In Music mode the beat locks to your tempo |
 
----
+- **Five modes:**
+  - **Normal:** blinks, looks around, follows tilt, sleeps when left alone.
+  - **Music:** an equaliser ring, floating notes, and a 112 BPM beat or your bobbing tempo.
+  - **Love:** heart-eyes, blush and floating hearts.
+  - **Motivation:** a 25-minute focus ring, a pep talk every 30 s, and confetti at the end.
+  - **Clock:** time, date and a seconds ring.
+- **One-button control:**
 
-## Hardware & Communication
+  | Press | Action |
+  |---|---|
+  | Tap | Next mode (also dismisses a reminder, or stops a GIF or message) |
+  | Double tap | Poke |
+  | Triple tap | Tilt-to-look on/off |
+  | Hold 1.5 s | Sleep / wake |
 
-![Hardware and Communication Architecture](images/hardware_communication_architecture.png)
+- **Phone web app** at `http://dokira.local`:
+  - **Networking:** joins your Wi-Fi and also runs its own access point (`Dokira`). A captive-portal DNS pops up the app when you join, and mDNS provides the `dokira.local` name.
+  - **API:** a 22-endpoint JSON REST API for modes, reactions, messages, GIFs, config, reminders, time and Wi-Fi setup.
+  - **Live mirror:** the app redraws Dokira's current face as SVG every 3 s.
+- **GIFs from flash:**
+  - **Storage:** a custom partition table gives about 12.9 MB of LittleFS on the 16 MB module.
+  - **Upload:** GIFs are streamed to flash in chunks from the phone.
+  - **Playback:** decoded with AnimatedGIF straight into the sprite.
+  - **Built-in:** four GIFs are compiled into the firmware.
+- **Calendar reminders:**
+  - **Sources:** up to 5 private iCal links (Google, iCloud, Outlook) plus 24 reminders of your own.
+  - **Streaming parser:** calendar files are read as they download rather than loaded whole. The parser handles repeating events, excluded dates, moved occurrences and cancelled events, and keeps the next 48 hours.
+  - **No stalls:** sync runs every 15 minutes as a FreeRTOS task on the second core, with a mutex around the shared event list, so the animation never stalls.
 
-### Main Hardware
+## Hardware
 
-| Component | Role |
+| Part | Connection |
 |---|---|
-| **ESP32-S3 WROOM-1 N16R8** | Main embedded controller |
-| **GC9A01 1.28-inch TFT** | 240 × 240 circular graphical display |
-| **IMU** | Motion/orientation sensing |
-| **Flash / LittleFS** | Graphical asset storage |
+| ESP32-S3 WROOM-1 N16R8 (16 MB flash) | USB |
+| GC9A01A 1.28″ 240 × 240 round TFT | SPI: SCL→36, SDA→35, DC→5, CS→10, RST→3V3, VCC→3V3 |
+| MPU6050 | I²C: SDA→8, SCL→9 (address 0x68), VCC→3V3 |
+| Push-button | GPIO 4 → GND (internal pull-up) |
 
-### Interfaces
+GPIO 35/36 are shared with the module's octal PSRAM, so **PSRAM must be disabled**.
 
-- **SPI** — GC9A01 display
-- **I²C / SPI** — IMU, depending on the selected sensor
-- **LittleFS** — flash-based graphical resources
+## Repository structure
 
----
-
-## Key Features
-
-- ESP32-S3 based embedded controller
-- 240 × 240 circular TFT graphical interface
-- Animated facial graphics
-- Eye movement and blinking
-- Wake-up animation
-- IMU-based motion interaction
-- State-based animation control
-- LittleFS-based graphical resource management
-- Embedded C/C++ development
-- Modular peripheral architecture
-
----
-
-## Animation System
-
-![Animation State Machine](images/animation_state_machine.png)
-
-The interface is organized into states such as:
-
-```text
-START / INIT
-      ↓
-   WAKE-UP
-      ↓
-     IDLE
-    ↙    ↘
- BLINK   MOTION
-           ↓
-      REACTION
-         ↓
-   RETURN TO IDLE
+```
+firmware/dokira_app/
+  dokira_app.ino     firmware: motion, modes, rendering, Wi-Fi, web API, GIF player, calendar sync, reminders
+  app.html           phone app source
+  app_html.h         phone app embedded in the firmware (generated from app.html)
+  dokira_types.h     shared structs (calendars, reminders, events)
+  dokira_gifs.h      4 built-in GIFs
+  dokira_fonts.h     smooth fonts (Playfair Display, Jost — SIL OFL 1.1)
+  dokira_logo.h      boot logo alpha mask
+  dokira_icon.h      home-screen icon
+  partitions.csv     16 MB layout: 3 MB app, ~12.9 MB LittleFS
+  SETUP.md           full build, first-boot and troubleshooting guide
+tools/
+  make_gifs.py       draws the built-in GIFs
+  make_fonts.py      converts TTF fonts to TFT_eSPI smooth-font data
+media/
+  photos/, clips/    photos and short clips of the device and app
+docs/first-prototype/
+  technical report and diagrams of the first version (display, IMU and LittleFS frames, before the Wi-Fi app)
 ```
 
-This separates animation timing, sensor events and display updates.
+## Build
 
----
+1. In Arduino IDE, install **TFT_eSPI**, **AnimatedGIF** (Larry Bank) and **ArduinoJson** 7.x.
+2. In TFT_eSPI's `User_Setup.h`, enable `LOAD_GLCD`, `LOAD_FONT2`, `LOAD_FONT4` and `SMOOTH_FONT`.
+3. Choose these board settings:
+   - Board: **ESP32S3 Dev Module**
+   - PSRAM: **Disabled**
+   - Flash: **16 MB**
+   - Partition scheme: any with SPIFFS. The sketch's own `partitions.csv` replaces it.
+4. Open `firmware/dokira_app/dokira_app.ino` and upload. Keep Dokira still while it boots (gyro calibration).
+5. On your phone, join the Wi-Fi network **Dokira-Setup**, pick your home Wi-Fi in the app, then open `http://dokira.local`.
 
-## IMU-Based Interaction
-
-![IMU Interaction Flow](images/imu_interaction_flow.png)
-
-The IMU provides motion-related measurements to the ESP32-S3. These measurements can be processed to determine movement/tilt conditions and select corresponding display behaviour.
-
----
-
-## Graphical Resource Management
-
-Graphical resources can be stored separately from application logic using LittleFS.
-
-A planned resource organization is:
-
-```text
-data/
-├── idle/
-├── blink/
-├── wake/
-└── reaction/
-```
-
-This allows graphical assets to be managed independently from the firmware logic.
-
----
-
-## Graphical Resource Management
-
-![Graphical Resource Management](images/graphical_resource_management.png)
-
-## Software Flow
-
-![Embedded Software Flow](images/software_flow.png)
-
-The documented firmware flow is:
-
-```text
-Initialize ESP32-S3
-        ↓
-Initialize TFT
-        ↓
-Initialize IMU
-        ↓
-Mount LittleFS
-        ↓
-Run Animation Loop
-        ↓
-Read IMU / Check Events
-        ↓
-Render Frame / Update TFT
-        ↺
-```
-
----
-
-## Technical Report
-
-The complete technical project report is available here:
-
-**[📄 View Technical Project Report](docs/Interactive_Embedded_Smart_Display_Technical_Report.pdf)**
-
-The report covers:
-
-1. Abstract
-2. Introduction
-3. Problem Statement
-4. Objectives
-5. System Architecture
-6. Hardware Components
-7. Software Requirements
-8. Communication Interfaces
-9. Display Rendering
-10. Animation System
-11. IMU-Based Interaction
-12. LittleFS Resource Management
-13. Software Flow
-14. Implementation
-15. Results and Observations
-16. Advantages and Limitations
-17. Future Scope
-18. Conclusion
-19. References
-
----
-
-## Technical Highlights
-
-### Embedded Controller
-ESP32-S3 is used as the central processing unit for display control, sensor processing and application logic.
-
-### Display Rendering
-The GC9A01 provides a **240 × 240 pixel circular graphical interface**. RGB565 representation requires approximately **115,200 bytes for a raw full frame**, making resource and frame handling relevant to the design.
-
-### Animation
-A state-based architecture coordinates:
-
-- Initialization
-- Wake-up sequence
-- Idle behaviour
-- Blink events
-- Motion reactions
-
-### Sensor Integration
-The IMU supplies motion-related measurements that can be mapped to interaction states.
-
-### Resource Management
-LittleFS provides flash-based storage for graphical assets, reducing the need to keep all graphical resources directly inside the application source.
-
----
-
-## Repository Structure
-
-```text
-Interactive-Embedded-Smart-Display/
-│
-├── README.md
-├── LICENSE
-├── .gitignore
-│
-├── docs/
-│   └── Interactive_Embedded_Smart_Display_Technical_Report.pdf
-│
-├── images/
-│   ├── README.md
-│   ├── system_architecture.png
-│   ├── hardware_communication_architecture.png
-│   ├── animation_state_machine.png
-│   ├── imu_interaction_flow.png
-│   └── software_flow_and_resource_management.png
-│
-├── src/
-│   └── README.md
-│
-├── include/
-│   └── README.md
-│
-└── data/
-    └── README.md
-```
-
----
-
-## Current Firmware Status
-
-The complete firmware source is **not currently included** in this repository.
-
-The repository intentionally does not contain fabricated or placeholder firmware. The actual source will be added once the implementation is consolidated and organized for release.
-
-This repository therefore serves as the current **technical documentation and project architecture record**, with the source-code structure already prepared for the next update.
-
----
-
-## Future Development
-
-- Complete and organize ESP32-S3 firmware
-- Advanced IMU calibration and filtering
-- Sensor-fusion based orientation estimation
-- Gesture recognition
-- Wireless control and notifications
-- Battery-powered operation
-- Custom PCB and enclosure
-- Robotics and IoT integration
-
----
+See [`firmware/dokira_app/SETUP.md`](firmware/dokira_app/SETUP.md) for the full guide, calendar links and troubleshooting.
 
 ## Author
 
-**Bhargab Gogoi**  
-M.Tech – Smart Grid | Electrical Engineering
-
+**Bhargab Gogoi**, M.Tech Smart Electric Grid, NIT Warangal · [Portfolio](https://bg0710.github.io) · [LinkedIn](https://www.linkedin.com/in/bg07/)
